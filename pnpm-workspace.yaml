@@ -3,7 +3,11 @@ packages:
 nodeLinker: hoisted
 autoInstallPeers: false
 overrides:
-  "@deepseek-ai/schemastery": 3.18.2
+  # Aligned with the host core (0.2.1-rc.2 ships schemastery 3.18.5). The 3.18.2 override
+  # predates the volatile()/role() config API, so it stripped .volatile() from the local
+  # copy and let the compiler borrow the host types — which then could not be named in
+  # the emitted declarations (TS2883).
+  "@deepseek-ai/schemastery": 3.18.5
 minimumReleaseAgeExclude:
   - '@deepseek-ai/dsh-client-store@0.2.0-rc.2'
   - '@deepseek-ai/dsh-client-ui-primitives@0.2.0-rc.2'

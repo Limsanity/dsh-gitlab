@@ -35,6 +35,9 @@ const PROJECT = 'group/proj'
 const detail = {
   workspaceId: '__configured__',
   project: PROJECT,
+  host: 'gitlab.com',
+  checkoutPath: '/repo',
+  foreign: true,
   mr: {
     iid: 3,
     title: 'Fix thing',
@@ -143,7 +146,7 @@ beforeEach(() => {
       return json({ turns: { 2: [{ url: 'https://gitlab.com/group/proj/-/merge_requests/3', host: 'gitlab.com', project: PROJECT, iid: 3 }] }, available: true })
     }
     if (url.includes('/gitlab/branch-mrs')) {
-      return json({ project: PROJECT, branch: 'fix', mrs: [{ iid: 3, title: 'Fix thing', sourceBranch: 'fix', targetBranch: 'main', webUrl: detail.mr.webUrl }] })
+      return json({ project: PROJECT, host: 'gitlab.com', branch: 'fix', mrs: [{ iid: 3, title: 'Fix thing', sourceBranch: 'fix', targetBranch: 'main', webUrl: detail.mr.webUrl }] })
     }
     if (url.includes('/gitlab/mr/commit')) {
       return json({ sha: 'abc', files: [{ path: 'src/a.ts', status: 'modified' }] })
@@ -178,6 +181,7 @@ describe('MrTurnTail', () => {
 
     expect(view.textContent).toContain('!3')
     expect(view.textContent).toContain('→ main')
+    expect(view.textContent).toContain(PROJECT)
     expect(view.textContent).toContain('mergeable')
     expect(view.textContent).toContain('3 提交')
     expect(view.textContent).toContain('2 文件')
@@ -203,7 +207,7 @@ describe('MrTurnTail', () => {
     await act(async () => { filesTab.click() })
     const fileRow = [...view.querySelectorAll('.gli-row')].find(row => row.textContent?.includes('src/a.ts')) as HTMLButtonElement
     await act(async () => { fileRow.click() })
-    expect(openReview).toHaveBeenCalledWith({ cwd: '/repo', project: PROJECT, iid: 3, path: 'src/a.ts' })
+    expect(openReview).toHaveBeenCalledWith({ cwd: '/repo', host: 'gitlab.com', project: PROJECT, iid: 3, path: 'src/a.ts' })
   })
 
   it('asks the agent to merge only after an explicit confirmation', async () => {
@@ -231,11 +235,14 @@ describe('MrTurnTail', () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
     expect(mergeViaAgent).toHaveBeenCalledWith({
       sessionId: 's1',
+      host: 'gitlab.com',
       project: PROJECT,
       iid: 3,
       sourceBranch: 'fix',
       targetBranch: 'main',
       webUrl: detail.mr.webUrl,
+      checkoutPath: '/repo',
+      expectedHeadSha: 'abc1234',
     })
     expect(view.textContent).toContain('已发送给 Agent')
   })
@@ -257,14 +264,14 @@ describe('MrDock', () => {
     expect(item.textContent).toContain('!3')
     expect(item.textContent).toContain('main')
     await act(async () => { item.click() })
-    expect(openReview).toHaveBeenCalledWith({ cwd: '/repo', project: PROJECT, iid: 3 })
+    expect(openReview).toHaveBeenCalledWith({ cwd: '/repo', host: 'gitlab.com', project: PROJECT, iid: 3 })
   })
 })
 
 describe('MrReviewPane', () => {
   it('lists files, opens one diff, and offers prev/next navigation', async () => {
     const useTabInfo = () => ({
-      tab: { navigation: { params: { cwd: '/repo', project: PROJECT, iid: 3 } }, actions: { close: vi.fn() } },
+      tab: { navigation: { params: { cwd: '/repo', host: 'gitlab.com', project: PROJECT, iid: 3 } }, actions: { close: vi.fn() } },
     })
     const view = await mount(<MrReviewPane useTabInfo={useTabInfo} host={host()} />)
     expect(view.textContent).toContain('Fix thing')

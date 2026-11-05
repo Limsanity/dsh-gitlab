@@ -20,24 +20,46 @@ import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 /** The services the surfaces use; both sides are optional at mount time. */
 export interface MrSurfacesHost {
   canOpenReview: boolean
-  openReview: (input: { cwd: string; project: string; iid: number; path?: string }) => void
+  openReview: (input: { cwd: string; host?: string; project: string; iid: number; path?: string }) => void
   /**
    * Whether a chat message can be submitted to the session (the card's
    * "let the agent merge" action). The card never calls the GitLab merge API.
    */
   canMergeViaAgent: boolean
-  mergeViaAgent: (input: { sessionId: string; project: string; iid: number; sourceBranch: string; targetBranch: string; webUrl: string | null }) => Promise<void>
+  mergeViaAgent: (input: {
+    sessionId: string
+    host: string
+    project: string
+    iid: number
+    sourceBranch: string
+    targetBranch: string
+    webUrl: string | null
+    checkoutPath: string
+    expectedHeadSha: string
+  }) => Promise<void>
 }
 
 /** The user-turn text a merge request from the card submits. */
-export function mergePrompt(input: { iid: number; sourceBranch: string; targetBranch: string; webUrl: string | null }): string {
+export function mergePrompt(input: {
+  iid: number
+  host: string
+  project: string
+  sourceBranch: string
+  targetBranch: string
+  webUrl: string | null
+  checkoutPath: string
+  expectedHeadSha: string
+}): string {
   return [
     `请合入这个 MR（用户已在审查卡上明确确认）：!${String(input.iid)} → ${input.targetBranch}`,
+    `项目：${input.project}（${input.host}）`,
     `源分支：${input.sourceBranch}`,
+    `检查目录：${input.checkoutPath}`,
+    `expected head sha：${input.expectedHeadSha}`,
     ...(input.webUrl === null ? [] : [input.webUrl]),
     '',
-    '执行前请重新 fetch，并按 release-mr 的闸门复核（G1–G4；staging 用 S1–S6）。',
-    '任一闸不过就停手并列出证据，不要试合、不要强推。',
+    '先 cd 到检查目录，确认工作区干净、当前分支等于源分支；重新 fetch 后按 release-mr 的闸门复核（G1–G4；staging 用 S1–S6）。',
+    'MR 当前 sha 必须等于 expected head sha；任一闸不过或 sha 不一致就停手并列出证据，不要试合、不要强推。',
   ].join('\n')
 }
 
@@ -73,6 +95,9 @@ interface MrFile {
 interface MrPayload {
   workspaceId: string
   project: string
+  host: string
+  checkoutPath: string
+  foreign: boolean
   mr: {
     iid: number
     title: string
@@ -111,6 +136,7 @@ interface MrFilePatch {
 
 interface BranchMrs {
   project: string
+  host: string
   branch: string | null
   mrs: Array<{ iid: number; title: string; sourceBranch: string; targetBranch: string; webUrl: string | null }>
 }
@@ -153,8 +179,8 @@ const detailInflight = new Map<string, Promise<MrPayload>>()
 const sessionRefsInflight = new Map<string, Promise<Record<string, MrRef[]>>>()
 const patchCache = new Map<string, MrFilePatch>()
 
-function detailKey(cwd: string, project: string, iid: number): string {
-  return `${cwd}\u0000${project}!${String(iid)}`
+function detailKey(cwd: string, host: string, project: string, iid: number): string {
+  return `${cwd}\u0000${host}/${project}!${String(iid)}`
 }
 
 /**
@@ -178,17 +204,17 @@ async function loadSessionRefs(sessionId: string): Promise<Record<string, MrRef[
 }
 
 async function loadDetail(
-  input: { cwd: string; project: string; iid: number },
+  input: { cwd: string; host: string; project: string; iid: number },
   options: { signal?: AbortSignal; refresh?: boolean } = {},
 ): Promise<MrPayload> {
-  const key = detailKey(input.cwd, input.project, input.iid)
+  const key = detailKey(input.cwd, input.host, input.project, input.iid)
   if (options.refresh !== true) {
     const cached = detailCache.get(key)
     if (cached !== undefined && Date.now() - cached.at < DETAIL_TTL_MS) return cached.value
     const inflight = detailInflight.get(key)
     if (inflight !== undefined) return inflight
   }
-  const params = new URLSearchParams({ cwd: input.cwd, project: input.project, iid: String(input.iid) })
+  const params = new URLSearchParams({ cwd: input.cwd, host: input.host, project: input.project, iid: String(input.iid) })
   if (options.refresh === true) params.set('refresh', '1')
   const promise = getJson<MrPayload>(`/gitlab/mr?${params.toString()}`, options.signal)
     .then(value => {
@@ -206,15 +232,15 @@ async function loadDetail(
 }
 
 async function loadPatch(
-  input: { cwd: string; project: string; iid: number; path: string },
+  input: { cwd: string; host: string; project: string; iid: number; path: string },
   options: { refresh?: boolean } = {},
 ): Promise<MrFilePatch> {
-  const key = detailKey(input.cwd, input.project, input.iid) + `\u0000${input.path}`
+  const key = detailKey(input.cwd, input.host, input.project, input.iid) + `\u0000${input.path}`
   if (options.refresh !== true) {
     const cached = patchCache.get(key)
     if (cached !== undefined) return cached
   }
-  const params = new URLSearchParams({ cwd: input.cwd, project: input.project, iid: String(input.iid), path: input.path })
+  const params = new URLSearchParams({ cwd: input.cwd, host: input.host, project: input.project, iid: String(input.iid), path: input.path })
   const value = await getJson<MrFilePatch>(`/gitlab/mr/file?${params.toString()}`)
   patchCache.set(key, value)
   while (patchCache.size > PATCH_CACHE_LIMIT) {
@@ -452,7 +478,7 @@ export function MrTurnTail(props: Record<string, unknown> & { host: MrSurfacesHo
       const next: CardItem[] = []
       for (const ref of refs) {
         try {
-          const detail = await loadDetail({ cwd, project: ref.project, iid: ref.iid }, { signal: controller.signal, refresh })
+          const detail = await loadDetail({ cwd, host: ref.host, project: ref.project, iid: ref.iid }, { signal: controller.signal, refresh })
           const baseline = readBaseline(sessionId, turn, ref.iid)
           const ids = detail.commits.map(commit => commit.id)
           if (baseline === null) writeBaseline(sessionId, turn, ref.iid, ids)
@@ -480,7 +506,7 @@ export function MrTurnTail(props: Record<string, unknown> & { host: MrSurfacesHo
 
   const openReview = (detail: MrPayload, path?: string): void => {
     if (cwd === undefined || !host.canOpenReview) return
-    host.openReview({ cwd, project: detail.project, iid: detail.mr.iid, path })
+    host.openReview({ cwd, host: detail.host, project: detail.project, iid: detail.mr.iid, path })
   }
 
   const loadCommitFiles = async (detail: MrPayload, commit: MrCommit): Promise<void> => {
@@ -489,7 +515,7 @@ export function MrTurnTail(props: Record<string, unknown> & { host: MrSurfacesHo
     setCommitFiles(previous => ({ ...previous, [key]: { loading: true } }))
     try {
       const body = await getJson<{ files: Array<{ path: string; status: MrFile['status'] }> }>(
-        `/gitlab/mr/commit?${new URLSearchParams({ cwd, project: detail.project, iid: String(detail.mr.iid), sha: commit.id }).toString()}`,
+        `/gitlab/mr/commit?${new URLSearchParams({ cwd, host: detail.host, project: detail.project, iid: String(detail.mr.iid), sha: commit.id }).toString()}`,
       )
       if (!mounted.current) return
       setCommitFiles(previous => ({ ...previous, [key]: { loading: false, files: body.files } }))
@@ -506,11 +532,14 @@ export function MrTurnTail(props: Record<string, unknown> & { host: MrSurfacesHo
     try {
       await host.mergeViaAgent({
         sessionId: sessionId ?? '',
+        host: detail.host,
         project: detail.project,
         iid,
         sourceBranch: detail.mr.sourceBranch,
         targetBranch: detail.mr.targetBranch,
         webUrl: detail.mr.webUrl,
+        checkoutPath: detail.checkoutPath,
+        expectedHeadSha: detail.mr.sha ?? '',
       })
       if (mounted.current) setMergeState(previous => ({ ...previous, [iid]: 'sent' }))
     } catch {
@@ -561,10 +590,21 @@ export function MrTurnTail(props: Record<string, unknown> & { host: MrSurfacesHo
                 <span className="gli-head-copy">
                   <span className="gli-head-line">
                     <span className="gli-mr">!{mr.iid}</span>
-                    <span className="gli-branch">→ {mr.targetBranch}</span>
+                    <span className="gli-branch" title={`${mr.sourceBranch} → ${mr.targetBranch}`}>
+                      <span className="gli-source">{mr.sourceBranch}</span>
+                      <span className="gli-arrow" aria-hidden="true"> → </span>
+                      <span className="gli-target">{mr.targetBranch}</span>
+                    </span>
+                    {detail.foreign && <span className="gli-tag" title={`外部项目 ${detail.host}/${detail.project}${detail.checkoutPath === '' ? '' : `\n本地 checkout：${detail.checkoutPath}`}`}>外部</span>}
                     <span className="gli-chevron" data-open={expanded ? 'true' : undefined}><IconChevron /></span>
                   </span>
                   <span className="gli-card-title">{mr.title}</span>
+                  {detail.foreign && (
+                    <span
+                      className="gli-repo"
+                      title={`${detail.host}/${detail.project}${detail.checkoutPath === '' ? '' : `\n本地 checkout：${detail.checkoutPath}`}`}
+                    >{detail.project}</span>
+                  )}
                   <span className="gli-card-meta">
                     <span className={`gli-status gli-status-${status.tone}`}>
                       <span className="gli-status-dot" aria-hidden="true" />
@@ -741,7 +781,7 @@ export function MrTurnTail(props: Record<string, unknown> & { host: MrSurfacesHo
                 )}
 
                 <div className="gli-foot">
-                  {host.canMergeViaAgent && sessionId !== undefined && mr.state === 'opened' && (
+                  {host.canMergeViaAgent && sessionId !== undefined && mr.state === 'opened' && detail.checkoutPath !== '' && (
                     <button
                       type="button"
                       className="gli-text-btn"
@@ -824,7 +864,7 @@ export function MrDock(props: Record<string, unknown> & { host: MrSurfacesHost }
           key={mr.iid}
           className="gli-dock-item"
           disabled={!host.canOpenReview}
-          onClick={() => { if (cwd !== undefined && host.canOpenReview) host.openReview({ cwd, project: state.project, iid: mr.iid }) }}
+          onClick={() => { if (cwd !== undefined && host.canOpenReview) host.openReview({ cwd, host: state.host ?? '', project: state.project, iid: mr.iid }) }}
           title={mr.title}
         >
           <span className="gli-mr">!{mr.iid}</span>
@@ -837,7 +877,7 @@ export function MrDock(props: Record<string, unknown> & { host: MrSurfacesHost }
 
 /* ─────────────────────────────── review pane ────────────────────────────── */
 
-interface PaneParams { cwd?: string; project?: string; iid?: number; path?: string }
+interface PaneParams { cwd?: string; host?: string; project?: string; iid?: number; path?: string }
 
 export function MrReviewPane(props: Record<string, unknown> & { host: MrSurfacesHost }): ReactNode {
   const { host, ...rest } = props
@@ -847,6 +887,7 @@ export function MrReviewPane(props: Record<string, unknown> & { host: MrSurfaces
   const info = readTab()
   const params = (info?.tab?.navigation?.params ?? {}) as PaneParams
   const cwd = typeof params.cwd === 'string' ? params.cwd : undefined
+  const linkHost = typeof params.host === 'string' && params.host !== '' ? params.host : undefined
   const project = typeof params.project === 'string' && params.project !== '' ? params.project : undefined
   const iid = typeof params.iid === 'number' ? params.iid : undefined
   const initialPath = typeof params.path === 'string' ? params.path : undefined
@@ -870,11 +911,11 @@ export function MrReviewPane(props: Record<string, unknown> & { host: MrSurfaces
   useEffect(() => () => { mounted.current = false }, [])
 
   const load = useCallback(async (refresh: boolean) => {
-    if (cwd === undefined || iid === undefined || project === undefined) return
+    if (cwd === undefined || linkHost === undefined || iid === undefined || project === undefined) return
     setLoading(true)
     setError('')
     try {
-      const detail = await loadDetail({ cwd, project, iid }, { refresh })
+      const detail = await loadDetail({ cwd, host: linkHost, project, iid }, { refresh })
       if (!mounted.current) return
       setPayload(detail)
     } catch (failure) {
@@ -883,7 +924,7 @@ export function MrReviewPane(props: Record<string, unknown> & { host: MrSurfaces
     } finally {
       if (mounted.current) setLoading(false)
     }
-  }, [cwd, iid, project])
+  }, [cwd, linkHost, iid, project])
 
   useEffect(() => { void load(false) }, [load])
 
@@ -892,13 +933,13 @@ export function MrReviewPane(props: Record<string, unknown> & { host: MrSurfaces
     let alive = true
     setPatchLoading(true)
     setPatchError('')
-    if (cwd === undefined) { setPatchLoading(false); setPatchError('缺少工作区路径'); return }
-    void loadPatch({ cwd, project: payload.project, iid: payload.mr.iid, path: selected })
+    if (cwd === undefined || linkHost === undefined) { setPatchLoading(false); setPatchError('缺少工作区路径'); return }
+    void loadPatch({ cwd, host: linkHost, project: payload.project, iid: payload.mr.iid, path: selected })
       .then(value => { if (alive) setPatch(value) })
       .catch(failure => { if (alive) setPatchError(failure instanceof Error ? failure.message : '无法读取补丁') })
       .finally(() => { if (alive) setPatchLoading(false) })
     return () => { alive = false }
-  }, [cwd, payload, selected])
+  }, [cwd, linkHost, payload, selected])
 
   // Reset the transient viewer when the tab switches to another MR.
   useEffect(() => {
@@ -934,11 +975,14 @@ export function MrReviewPane(props: Record<string, unknown> & { host: MrSurfaces
     try {
       await host.mergeViaAgent({
         sessionId,
+        host: payload.host,
         project: payload.project,
         iid: payload.mr.iid,
         sourceBranch: payload.mr.sourceBranch,
         targetBranch: payload.mr.targetBranch,
         webUrl: payload.mr.webUrl,
+        checkoutPath: payload.checkoutPath,
+        expectedHeadSha: payload.mr.sha ?? '',
       })
       if (mounted.current) setMergeState('sent')
     } catch {
@@ -946,7 +990,7 @@ export function MrReviewPane(props: Record<string, unknown> & { host: MrSurfaces
     }
   }
 
-  if (cwd === undefined || iid === undefined || project === undefined) {
+  if (cwd === undefined || linkHost === undefined || iid === undefined || project === undefined) {
     return <div className="gli-pane gli-pane-empty">缺少作品参数，请从对话中的 MR 卡片打开。</div>
   }
   if (loading && payload === null) {
@@ -972,7 +1016,12 @@ export function MrReviewPane(props: Record<string, unknown> & { host: MrSurfaces
           <div className="gli-pane-copy">
             <div className="gli-head-line">
               <span className="gli-mr">!{mr.iid}</span>
-              <span className="gli-branch">→ {mr.targetBranch}</span>
+              <span className="gli-branch" title={`${mr.sourceBranch} → ${mr.targetBranch}`}>
+                <span className="gli-source">{mr.sourceBranch}</span>
+                <span className="gli-arrow" aria-hidden="true"> → </span>
+                <span className="gli-target">{mr.targetBranch}</span>
+              </span>
+              {payload.foreign && <span className="gli-tag" title={`外部项目 ${payload.host}/${payload.project}${payload.checkoutPath === '' ? '' : `\n本地 checkout：${payload.checkoutPath}`}`}>外部</span>}
               <span className={`gli-status gli-status-${status.tone}`}>
                 <span className="gli-status-dot" aria-hidden="true" />
                 {status.text}
@@ -980,6 +1029,12 @@ export function MrReviewPane(props: Record<string, unknown> & { host: MrSurfaces
             </div>
             <div className="gli-pane-title">{mr.title}</div>
             <div className="gli-pane-meta">
+              {payload.foreign && (
+                <>
+                  <span className="gli-repo" title={`${payload.host}/${payload.project}`}>{payload.project}</span>
+                  <span className="gli-sep">·</span>
+                </>
+              )}
               <span className="gli-num">{payload.commits.length}</span> 提交 ·
               <span className="gli-num">{payload.files.length}</span> 文件
               {payload.identity.email !== null && <span> · 你：{payload.identity.email}</span>}
@@ -1000,7 +1055,7 @@ export function MrReviewPane(props: Record<string, unknown> & { host: MrSurfaces
           </div>
         </div>
         <div className="gli-pane-bar">
-          {host.canMergeViaAgent && sessionId !== undefined && mr.state === 'opened' && (
+          {host.canMergeViaAgent && sessionId !== undefined && mr.state === 'opened' && payload.checkoutPath !== '' && (
             <button
               type="button"
               className="gli-text-btn"
@@ -1246,7 +1301,10 @@ export const MR_STYLES = `
 .gli-head-copy{display:flex;flex-direction:column;min-width:0;flex:1;gap:1px}
 .gli-head-line{display:flex;align-items:center;gap:8px;min-width:0}
 .gli-mr{font-family:var(--ds-font-family-code,var(--dsw-font-family-mono,ui-monospace,SFMono-Regular,Menlo,monospace));font-size:13px;line-height:20px;font-weight:600;letter-spacing:.01em;flex:none}
-.gli-branch{font-size:12px;line-height:20px;color:var(--dsw-alias-label-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.gli-branch{display:inline-flex;align-items:center;flex:0 1 auto;min-width:0;font-size:12px;line-height:20px;color:var(--dsw-alias-label-secondary);white-space:nowrap;overflow:hidden}
+.gli-source{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gli-arrow{flex:none;color:var(--dsw-alias-label-tertiary)}
+.gli-target{flex:none;white-space:nowrap}
 .gli-status{display:inline-flex;align-items:center;gap:5px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);white-space:nowrap;flex:none}
 .gli-status-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
 .gli-status-ok{color:var(--dsw-alias-state-success-primary)}
@@ -1264,6 +1322,7 @@ export const MR_STYLES = `
 .gli-minus{color:var(--dsw-alias-state-error-primary);font-family:var(--ds-font-family-code,var(--dsw-font-family-mono,ui-monospace,SFMono-Regular,Menlo,monospace));font-variant-numeric:tabular-nums}
 .gli-warn-line{font-size:11px;line-height:16px;color:var(--dsw-alias-state-warning-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .gli-ok-line{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
+.gli-repo{font-family:var(--ds-font-family-code,var(--dsw-font-family-mono,ui-monospace,SFMono-Regular,Menlo,monospace));font-size:10.5px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .gli-body{border-top:0.5px solid var(--dsw-alias-border-l2);padding:8px 0 0}
 .gli-body-bar{display:flex;align-items:center;gap:8px;padding:0 12px 8px;flex-wrap:wrap}
 .gli-seg{display:inline-flex;align-items:center;gap:2px;padding:2px;border:0.5px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-interactive-bg-hover)}

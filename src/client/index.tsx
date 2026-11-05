@@ -539,6 +539,18 @@ async function fetchSkillStatus(): Promise<SkillStatusView | null> {
   }
 }
 
+/** The GitLab instance a source targets; unset means the plugin default (gitlab.com). */
+function sourceHost(source: SkillSourceView): string {
+  const base = source.baseUrl ?? 'https://gitlab.com/api/v4'
+  return base.replace(/^https?:\/\//, '').replace(/\/api\/v4\/?$/, '').replace(/\/.*$/, '')
+}
+
+/** A filesystem-safe default source id derived from the instance host (the id is also the checkout dir). */
+function defaultSourceId(host: string): string {
+  const first = host.replace(/^https?:\/\//, '').split('.')[0] ?? ''
+  return first.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^-+|-+$/g, '') || 'source'
+}
+
 /** POST one skills-management operation; returns whether the host accepted it. */
 async function postSkills(path: string, body: unknown): Promise<boolean> {
   try {
@@ -561,11 +573,18 @@ function GitlabSkillsPanel(): JSX.Element {
   const [note, setNote] = useState<string | null>(null)
   const [newId, setNewId] = useState('')
   const [newGroup, setNewGroup] = useState('')
+  const [newHost, setNewHost] = useState('')
+  const [hosts, setHosts] = useState<string[]>([])
 
   const load = useCallback(async (): Promise<void> => {
-    const fresh = await fetchSkillStatus()
+    const [fresh, settings] = await Promise.all([fetchSkillStatus(), fetchGitlabSettings()])
     if (fresh === null) setLoadError('cannot reach the skills status route')
     else { setStatus(fresh); setLoadError(null) }
+    // The instance list is the hosts that already hold a token: a source without one would fall
+    // back to the plugin default (gitlab.com) and 404 on every other instance.
+    const configured = settings?.hostTokens ?? []
+    setHosts(configured)
+    setNewHost(current => (current !== '' ? current : (configured[0] ?? '')))
   }, [])
   useEffect(() => { void load() }, [load])
 
@@ -619,13 +638,22 @@ function GitlabSkillsPanel(): JSX.Element {
   }
 
   const addSource = async (): Promise<void> => {
-    const id = newId.trim()
+    const host = newHost.trim()
     const group = newGroup.trim()
+    // The id doubles as the local checkout directory, so derive it from the instance when omitted.
+    const id = newId.trim() !== '' ? newId.trim() : (host === '' ? '' : defaultSourceId(host))
     if (id === '' || group === '' || status === null) return
+    if (status.sources.some(source => source.id === id)) {
+      setNote(`source id "${id}" already exists — pick another id`)
+      return
+    }
     setBusy('add')
     setNote(null)
-    if (await saveSources([...status.sources, { id, group, repos: [] }])) {
-      setNote(`added source ${id}`)
+    // Pin the source to the chosen instance; without baseUrl the host would use the plugin default.
+    const baseUrl = host === '' ? undefined : `https://${host}/api/v4`
+    const next = [...status.sources, { id, group, ...(baseUrl === undefined ? {} : { baseUrl }), repos: [] }]
+    if (await saveSources(next)) {
+      setNote(baseUrl === undefined ? `added source ${id}` : `added source ${id} → ${host}`)
       setNewId('')
       setNewGroup('')
     } else {
@@ -655,16 +683,19 @@ function GitlabSkillsPanel(): JSX.Element {
 
   return (
     <>
-      <p style={style.sub}>Each repository under a configured group is one skill (a root SKILL.md). Add a source to list its remote repositories, then clone them individually, or use Sync to pull the whole group.</p>
+      <p style={style.sub}>Each repository under a configured group is one skill (a root SKILL.md). A source binds one group to one GitLab instance; add it to list the remote repositories, then clone them individually, or use Sync to pull the whole group.</p>
       <div style={style.section}>Add source</div>
       <div style={style.createBar}>
-        <Input
-          style={{ flex: 1, minWidth: 120 }}
-          placeholder="source id"
-          value={newId}
-          onChange={event => setNewId(event.target.value)}
-          disabled={busy !== null}
-        />
+        <select
+          style={{ ...style.select, minWidth: 200 }}
+          value={newHost}
+          onChange={event => setNewHost(event.target.value)}
+          disabled={busy !== null || hosts.length === 0}
+          title="GitLab instance — one of the hosts that holds a token"
+        >
+          {hosts.length === 0 ? <option value="">no instance configured</option> : null}
+          {hosts.map(host => <option key={host} value={host}>{host}</option>)}
+        </select>
         <Input
           style={{ flex: 1, minWidth: 180 }}
           placeholder="group (org/skills)"
@@ -672,8 +703,18 @@ function GitlabSkillsPanel(): JSX.Element {
           onChange={event => setNewGroup(event.target.value)}
           disabled={busy !== null}
         />
-        <Button variant="primary" size="sm" disabled={busy !== null || newId.trim() === '' || newGroup.trim() === ''} onClick={() => void addSource()}>{busy === 'add' ? 'Adding…' : 'Add'}</Button>
+        <Input
+          style={{ flex: 1, minWidth: 130 }}
+          placeholder={newHost === '' ? 'source id' : `source id (${defaultSourceId(newHost)})`}
+          value={newId}
+          onChange={event => setNewId(event.target.value)}
+          disabled={busy !== null}
+        />
+        <Button variant="primary" size="sm" disabled={busy !== null || newHost === '' || newGroup.trim() === ''} onClick={() => void addSource()}>{busy === 'add' ? 'Adding…' : 'Add'}</Button>
       </div>
+      {hosts.length === 0
+        ? <p style={style.meta}>Configure a per-host token above first — a source needs an instance to authenticate against.</p>
+        : null}
       <div style={style.section}>Sources</div>
       {status.sources.length === 0
         ? <p style={style.meta}>No skill sources configured.</p>
@@ -682,6 +723,7 @@ function GitlabSkillsPanel(): JSX.Element {
               <div style={{ ...style.mrRow, borderTop: 'none' }}>
                 <span style={{ flex: 1, fontWeight: 600, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{source.id}</span>
                 <span style={style.meta}>{source.group}</span>
+                <span style={style.meta} title={source.baseUrl ?? 'plugin default (gitlab.com)'}>{sourceHost(source)}</span>
                 <Button variant="ghost" size="sm" disabled={busy !== null} onClick={() => void sync(source.id)}>{busy === `sync:${source.id}` ? 'Syncing…' : 'Sync'}</Button>
                 <Button variant="ghost" size="sm" disabled={busy !== null} onClick={() => void removeSource(source.id)}>{busy === `removeSource:${source.id}` ? 'Removing…' : 'Remove'}</Button>
               </div>

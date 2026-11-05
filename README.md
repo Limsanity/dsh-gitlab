@@ -19,6 +19,7 @@ DeepSeek Harness 的 Web UI 插件:在会话面板展示当前工作区对应 Gi
 - 数据实时来自 GitLab API,不是把 `git log` 结果抄进消息,所以 MR 更新后卡片会提示「自上次查看后 +N 提交」
 - 授权:`token` 需要 `read_api`;卡片按「会话工作区 → 检测到的 GitLab 项目」校验,链接指向别的项目时不会借用本工作区的 token
 - 只消费规范形式的 MR 链接(`https://<host>/<group>/<project>/-/merge_requests/<iid>`);自建实例若部署在子路径下,项目路径会带上前缀而无法匹配
+- 会话可以展示**其他项目**的 MR,前提是该项目的本地 checkout 能被找到(`checkoutRoots` 下的 `<root>/<host>/<project>`,或已注册的 workspace);提交归属、G1–G4 闸门和「让 Agent 合入」都在那个 checkout 里执行。没有本地 checkout 的项目只提供链接,不出卡。跨 host 只使用 settings 里该 host 的 token,不会回退到默认 token
 - GitLab 16.11(JH)的 `/merge_requests/:iid/diffs` 在大页时返回 500,插件会自动回退到 `/changes`;单页文件超过 300 个时只列前 300 个
 
 Host 路由(均在 loopback fence 内,受 Web 登录 cookie 保护):`GET /gitlab/session-mrs`、`GET /gitlab/mr`、`GET /gitlab/mr/commit`、`GET /gitlab/mr/file`、`GET /gitlab/branch-mrs`。
@@ -49,6 +50,7 @@ dsh plugin --profile web add file:/path/to/lim324-dsh-gitlab-0.1.0.tgz
         # project: group/proj        # 显式固定项目,跳过 workspace 枚举
         # baseUrl: https://git.internal.example/gitlab/api/v4  # 非标准 API 路径
         # tokenEnv: GITLAB_TOKEN     # credential-ref / 环境变量名(默认 GITLAB_TOKEN)
+        # checkoutRoots: ["~/Desktop/gitlab"]  # 外部项目卡片的本地 checkout 根目录
 ```
 
 ## GitLab Skill 同步

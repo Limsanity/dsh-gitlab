@@ -21,6 +21,7 @@ The card and pane never call a GitLab write API. "Let the agent merge" only send
 - Evidence is fetched live from the GitLab API instead of being transcribed from `git log`, so after the MR moves the card reports "new commits since your last view"
 - Authorization: the token needs `read_api`; the routes resolve "session workspace → detected GitLab project", and a link to a different project never borrows this workspace's token
 - Only canonical MR links (`https://<host>/<group>/<project>/-/merge_requests/<iid>`) are consumed; a self-managed instance served under a sub-path yields a prefixed project path that will not match
+- A session may show MRs from **other projects** when that project has a local checkout (`<root>/<host>/<project>` under `checkoutRoots`, or a registered workspace). Commit authorship, the G1–G4 gates and "let the agent merge" all run in that checkout; a project without one gets a link only, no card. A foreign host uses only its per-host token, never the default token
 - GitLab 16.11 (JH) answers 500 for large `/merge_requests/:iid/diffs` pages; the plugin falls back to `/changes`, and lists at most the first 300 files
 
 Host routes (loopback-fenced, Web session cookie): `GET /gitlab/session-mrs`, `GET /gitlab/mr`, `GET /gitlab/mr/commit`, `GET /gitlab/mr/file`, `GET /gitlab/branch-mrs`.
@@ -51,6 +52,7 @@ Requires platform capabilities: guard seats, the settings seam, and the Web sett
         # project: group/proj        # pin one project, skipping workspace enumeration
         # baseUrl: https://git.internal.example/gitlab/api/v4  # non-standard API path
         # tokenEnv: GITLAB_TOKEN     # credential-ref / environment variable name (default GITLAB_TOKEN)
+        # checkoutRoots: ["~/Desktop/gitlab"]  # roots searched for a foreign project's local checkout
 ```
 
 ## GitLab skill sync

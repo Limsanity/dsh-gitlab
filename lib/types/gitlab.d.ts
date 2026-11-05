@@ -54,6 +54,62 @@ export interface MrRow {
     author: string | null;
     webUrl: string | null;
 }
+/** One merge request's reviewable detail row. */
+export interface MrDetailRow {
+    iid: number;
+    title: string;
+    state: string;
+    webUrl: string | null;
+    sourceBranch: string;
+    targetBranch: string;
+    author: {
+        name: string | null;
+        username: string | null;
+    };
+    hasConflicts: boolean;
+    /** GitLab 15.6+ mergeability verdict; null on older instances. */
+    detailedMergeStatus: string | null;
+    /** Legacy verdict kept for instances without `detailed_merge_status`. */
+    mergeStatus: string | null;
+    /** `changes_count` is a string: the API may answer `"1000+"` when truncated. */
+    changesCount: string | null;
+    sha: string | null;
+    createdAt: string | null;
+    updatedAt: string | null;
+}
+/** One commit of a merge request. */
+export interface MrCommitRow {
+    id: string;
+    shortId: string;
+    title: string;
+    authorName: string | null;
+    authorEmail: string | null;
+    authoredDate: string | null;
+    /** More than one parent marks a merge commit, which the release gate rejects. */
+    parentCount: number;
+    /**
+     * Whether this looks like a merge commit. GitLab 16.11 returns an empty
+     * `parent_ids` for MR commits, so the conventional merge title is the
+     * remaining signal; a real multi-parent commit always sets it too.
+     */
+    mergeSuspect: boolean;
+    webUrl: string | null;
+}
+/** One changed file of a merge request or one commit. */
+export interface MrDiffRow {
+    path: string;
+    oldPath: string | null;
+    newFile: boolean;
+    deletedFile: boolean;
+    renamedFile: boolean;
+    /** Unified patch; null when the API omitted it (binary, generated or oversized). */
+    patch: string | null;
+}
+/** A GitLab REST failure carrying the HTTP status the routes translate. */
+export declare class GitlabHttpError extends Error {
+    readonly status: number;
+    constructor(status: number, message: string);
+}
 /** One project row in a group listing, reduced to what skill discovery needs. */
 export interface GroupProjectRow {
     /** Project basename, e.g. `skill-foo`. */
@@ -121,4 +177,25 @@ export declare class GitlabApi {
     closeMr(project: string, iid: number): Promise<void>;
     /** Merge one MR. */
     mergeMr(project: string, iid: number): Promise<void>;
+    /** One merge request's review metadata. */
+    getMr(project: string, iid: number): Promise<MrDetailRow>;
+    /** A merge request's commits, oldest first as GitLab returns them. */
+    listMrCommits(project: string, iid: number, perPage?: number): Promise<{
+        commits: MrCommitRow[];
+        hasMore: boolean;
+    }>;
+    /**
+     * A merge request's changed files, one page at a time.
+     *
+     * GitLab 15.7+ serves `/diffs` with pagination; older instances answer 404
+     * and only expose the single-response `/changes` endpoint. Both carry the
+     * unified patch, so callers get the same shape either way.
+     */
+    listMrDiffs(project: string, iid: number, page?: number, perPage?: number): Promise<{
+        diffs: MrDiffRow[];
+        hasMore: boolean;
+        overflow: boolean;
+    }>;
+    /** The files one commit touched, without their patches. */
+    listCommitDiffs(project: string, sha: string): Promise<MrDiffRow[]>;
 }

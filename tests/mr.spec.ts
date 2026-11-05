@@ -5,7 +5,8 @@
  * the Web card consumes.
  */
 
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -300,9 +301,49 @@ describe('MR review routes', () => {
     // The dock route filters open MRs by the checkout's current branch; the
     // configured project has no checkout, so it reports the branch as null.
     const branch = await (await fetch(`${base}/gitlab/branch-mrs?workspaceId=__configured__`)).json() as { branch: string | null; mrs: unknown[] }
-    expect(branch).toEqual({ workspaceId: '__configured__', project: 'group/proj', branch: null, mrs: [] })
+    expect(branch).toEqual({ workspaceId: '__configured__', project: 'group/proj', host: '', branch: null, mrs: [] })
 
     expect(seen.some(entry => entry.includes('/merge_requests/3/commits'))).toBe(true)
+  })
+
+  it('reads a foreign project only when a matching local checkout anchors it', { timeout: 60_000 }, async () => {
+    const checkoutRoot = await mkdtemp(join(tmpdir(), 'dsh-gitlab-checkout-'))
+    const checkout = join(checkoutRoot, 'gitlab.com', 'group', 'proj')
+    try {
+      await mkdir(checkout, { recursive: true })
+      execFileSync('git', ['-C', checkout, 'init', '--quiet'])
+      execFileSync('git', ['-C', checkout, 'remote', 'add', 'origin', 'https://gitlab.com/group/proj.git'])
+      execFileSync('git', ['-C', checkout, 'config', 'user.email', 'dev@example.com'])
+      execFileSync('git', ['-C', checkout, 'config', 'user.name', 'dev'])
+
+      const { fetchImpl } = fakeGitlab()
+      GitlabUi.internals.fetchImpl = fetchImpl
+      const loaded = await loadComposition([
+        ...WEBSERVER_ROW,
+        "- name: '@lim324/dsh-gitlab'",
+        '  config:',
+        '    pollMs: 5000',
+        '    checkoutRoots:',
+        `      - '${checkoutRoot}'`,
+        '',
+      ])
+      const base = `http://127.0.0.1:${String(loaded.webServer.port)}`
+
+      // No cwd/workspace: the checkout is the only anchor.
+      const response = await fetch(`${base}/gitlab/mr?host=gitlab.com&project=group%2Fproj&iid=3`)
+      expect(response.status).toBe(200)
+      const payload = await response.json() as MrReviewPayload
+      expect(payload).toMatchObject({ host: 'gitlab.com', checkoutPath: checkout, foreign: true })
+      expect(payload.identity.email).toBe('dev@example.com')
+      expect(payload.commits.map(commit => commit.mine)).toEqual(['me', 'other', 'me'])
+
+      // A project with no local checkout is not readable.
+      expect((await fetch(`${base}/gitlab/mr?host=gitlab.com&project=group%2Fother&iid=3`)).status).toBe(404)
+      // A malformed host is rejected before any lookup.
+      expect((await fetch(`${base}/gitlab/mr?host=evil%2Fhost&project=group%2Fproj&iid=3`)).status).toBe(400)
+    } finally {
+      await rm(checkoutRoot, { recursive: true, force: true })
+    }
   })
 
   it('falls back to the single-response changes endpoint on older GitLab', { timeout: 60_000 }, async () => {

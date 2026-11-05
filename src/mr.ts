@@ -73,6 +73,7 @@ interface FileSet {
 export interface MrWorkspaceStatus {
   gitlab: boolean
   project: string | null
+  remote: { host: string; project: string } | null
   currentBranch: string | null
   mrs: ReadonlyArray<{
     iid: number
@@ -99,6 +100,19 @@ export interface MrRouteOptions {
   projectForWorkspace: (workspaceId: string) => string | null
   workspaceFor: (workspaceId: string) => MrWorkspace | undefined
   apiForProject: (project: string) => GitlabApi | undefined
+  /** A client for a project outside the open workspace, tokenized per host. */
+  apiForTarget: (host: string, project: string) => GitlabApi
+  /** The local checkout anchoring a foreign project's identity and gates. */
+  resolveCheckout: (host: string, project: string) => Promise<string | undefined>
+}
+
+/** One resolved MR target: the open workspace's project or a local checkout. */
+interface ResolvedTarget {
+  api: GitlabApi
+  project: string
+  host: string
+  checkoutPath: string
+  foreign: boolean
 }
 
 /** Test seams for git identity and the clock. */
@@ -142,6 +156,9 @@ export interface MrFileSummary {
 export interface MrReviewPayload {
   workspaceId: string
   project: string
+  host: string
+  checkoutPath: string
+  foreign: boolean
   mr: MrDetailRow
   commits: Array<MrCommitRow & { mine: 'me' | 'other' | 'unknown' }>
   files: MrFileSummary[]
@@ -338,6 +355,10 @@ function positiveInt(raw: string | null): number | undefined {
   return Number.isSafeInteger(value) && value > 0 ? value : undefined
 }
 
+function validHost(raw: string): boolean {
+  return /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d{1,5})?$/i.test(raw) && raw.length <= 255
+}
+
 function boundedText(raw: string | null, max: number): string | undefined {
   if (raw === null || raw === '') return undefined
   return raw.length <= max && !raw.includes('\u0000') ? raw : undefined
@@ -381,8 +402,7 @@ export function registerMrRoutes(options: MrRouteOptions): void {
     return cwd === null || cwd === '' ? undefined : workspaceIdForCwd(cwd)
   }
 
-  const loadIdentity = async (workspaceId: string): Promise<GitIdentity> => {
-    const dir = options.workspaceFor(workspaceId)?.path ?? ''
+  const loadIdentity = async (dir: string): Promise<GitIdentity> => {
     if (dir === '') return { email: null, name: null }
     const cached = identityCache.get(dir)
     if (cached !== undefined && now() - cached.at < IDENTITY_TTL_MS) return cached.value
@@ -454,18 +474,53 @@ export function registerMrRoutes(options: MrRouteOptions): void {
     return undefined
   }
 
-  const resolveTarget = async (
-    workspaceId: string,
-    requestedProject: string | null,
-  ): Promise<{ status: MrWorkspaceStatus; api: GitlabApi; project: string } | undefined> => {
-    const status = await options.ensureWorkspace(workspaceId)
-    if (status === undefined || !status.gitlab || status.project === null || status.project === '') return undefined
-    const project = options.projectForWorkspace(workspaceId) ?? status.project
-    if (requestedProject !== null && requestedProject !== '' && requestedProject !== project) return undefined
-    const api = options.apiForProject(project)
-    if (api === undefined) return undefined
-    return { status, api, project }
+  const resolveTarget = async (input: {
+    workspaceId?: string
+    host?: string
+    project?: string
+  }): Promise<ResolvedTarget | undefined> => {
+    const { workspaceId, host, project: requestedProject } = input
+    // A link to a project other than the workspace's known project must not
+    // start the workspace detection/probe just to be rejected.
+    const knownProject = workspaceId === undefined ? null : options.projectForWorkspace(workspaceId)
+    const workspaceCouldMatch = workspaceId !== undefined
+      && (requestedProject === undefined || requestedProject === '' || knownProject === null || knownProject === requestedProject)
+    if (workspaceCouldMatch) {
+      const status = await options.ensureWorkspace(workspaceId)
+      if (status !== undefined && status.gitlab && status.project !== null && status.project !== '') {
+        const project = options.projectForWorkspace(workspaceId) ?? status.project
+        const workspaceHost = status.remote?.host
+        const projectMatches = requestedProject === undefined || requestedProject === '' || requestedProject === project
+        const hostMatches = host === undefined || host === '' || workspaceHost === undefined || host === workspaceHost
+        if (projectMatches && hostMatches) {
+          const api = options.apiForProject(project)
+          if (api !== undefined) {
+            return {
+              api,
+              project,
+              host: workspaceHost ?? host ?? '',
+              checkoutPath: options.workspaceFor(workspaceId)?.path ?? '',
+              foreign: false,
+            }
+          }
+        }
+      }
+    }
+    if (requestedProject !== undefined && requestedProject !== '' && host !== undefined && host !== '') {
+      const checkout = await options.resolveCheckout(host, requestedProject)
+      if (checkout !== undefined) {
+        const api = options.apiForTarget(host, requestedProject)
+        return { api, project: requestedProject, host, checkoutPath: checkout, foreign: true }
+      }
+    }
+    return undefined
   }
+
+  const targetParams = (url: URL): { workspaceId?: string; host?: string; project?: string } => ({
+    workspaceId: workspaceForRequest(url),
+    host: boundedText(url.searchParams.get('host'), 255) ?? undefined,
+    project: boundedText(url.searchParams.get('project'), 512) ?? undefined,
+  })
 
   // ── turn-local MR links ──────────────────────────────────────────────────
   ctx.effect(() => ctx.webServer.register({
@@ -563,17 +618,21 @@ export function registerMrRoutes(options: MrRouteOptions): void {
       }
       try {
         const url = new URL(req.url ?? '/', 'http://x')
-        const workspaceId = workspaceForRequest(url)
+        const params = targetParams(url)
         const iid = positiveInt(url.searchParams.get('iid'))
-        if (workspaceId === undefined) {
-          sendJson(res, 400, { error: 'missing workspace' })
-          return
-        }
         if (iid === undefined) {
           sendJson(res, 400, { error: 'missing iid' })
           return
         }
-        const target = await resolveTarget(workspaceId, url.searchParams.get('project'))
+        if (params.host !== undefined && !validHost(params.host)) {
+          sendJson(res, 400, { error: 'invalid host' })
+          return
+        }
+        if (params.workspaceId === undefined && (params.host === undefined || params.project === undefined)) {
+          sendJson(res, 400, { error: 'missing workspace or host/project' })
+          return
+        }
+        const target = await resolveTarget(params)
         if (target === undefined) {
           sendJson(res, 404, { error: 'unknown workspace or project' })
           return
@@ -583,7 +642,7 @@ export function registerMrRoutes(options: MrRouteOptions): void {
           target.api.getMr(target.project, iid),
           target.api.listMrCommits(target.project, iid),
           loadFiles(target.api, target.project, iid, force),
-          loadIdentity(workspaceId),
+          loadIdentity(target.checkoutPath),
         ])
         const files: MrFileSummary[] = []
         for (const path of fileSet.order) {
@@ -600,8 +659,11 @@ export function registerMrRoutes(options: MrRouteOptions): void {
           })
         }
         const payload: MrReviewPayload = {
-          workspaceId,
+          workspaceId: params.workspaceId ?? '',
           project: target.project,
+          host: target.host,
+          checkoutPath: target.checkoutPath,
+          foreign: target.foreign,
           mr,
           commits: commitPage.commits.map(commit => ({ ...commit, mine: classifyCommit(commit, identity) })),
           files,
@@ -629,14 +691,15 @@ export function registerMrRoutes(options: MrRouteOptions): void {
       }
       try {
         const url = new URL(req.url ?? '/', 'http://x')
-        const workspaceId = workspaceForRequest(url)
+        const params = targetParams(url)
         const iid = positiveInt(url.searchParams.get('iid'))
         const sha = boundedText(url.searchParams.get('sha'), 64)
-        if (workspaceId === undefined || iid === undefined || sha === undefined || !/^[0-9a-f]{7,64}$/i.test(sha)) {
+        const hasTarget = params.workspaceId !== undefined || (params.host !== undefined && params.project !== undefined)
+        if (!hasTarget || (params.host !== undefined && !validHost(params.host)) || iid === undefined || sha === undefined || !/^[0-9a-f]{7,64}$/i.test(sha)) {
           sendJson(res, 400, { error: 'missing or invalid parameters' })
           return
         }
-        const target = await resolveTarget(workspaceId, url.searchParams.get('project'))
+        const target = await resolveTarget(params)
         if (target === undefined) {
           sendJson(res, 404, { error: 'unknown workspace or project' })
           return
@@ -667,14 +730,15 @@ export function registerMrRoutes(options: MrRouteOptions): void {
       }
       try {
         const url = new URL(req.url ?? '/', 'http://x')
-        const workspaceId = workspaceForRequest(url)
+        const params = targetParams(url)
         const iid = positiveInt(url.searchParams.get('iid'))
         const path = boundedText(url.searchParams.get('path'), 1024)
-        if (workspaceId === undefined || iid === undefined || path === undefined) {
+        const hasTarget = params.workspaceId !== undefined || (params.host !== undefined && params.project !== undefined)
+        if (!hasTarget || (params.host !== undefined && !validHost(params.host)) || iid === undefined || path === undefined) {
           sendJson(res, 400, { error: 'missing or invalid parameters' })
           return
         }
-        const target = await resolveTarget(workspaceId, url.searchParams.get('project'))
+        const target = await resolveTarget(params)
         if (target === undefined) {
           sendJson(res, 404, { error: 'unknown workspace or project' })
           return
@@ -728,6 +792,7 @@ export function registerMrRoutes(options: MrRouteOptions): void {
         sendJson(res, 200, {
           workspaceId,
           project: status.project,
+          host: status.remote?.host ?? '',
           branch,
           mrs: mrs.map(mr => ({
             iid: mr.iid,

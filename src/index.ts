@@ -18,7 +18,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
@@ -99,6 +99,14 @@ export interface Config {
   hostTokens?: Volatile<Readonly<Record<string, string>> | undefined>
   /** Local checkout root; each source clones its repositories under `<skillCloneRoot>/<id>/`. */
   skillCloneRoot?: string
+  /**
+   * Roots scanned for a local checkout of an MR's project. A foreign-project
+   * card (a different project than the open workspace) is only readable and
+   * actionable when one of these roots contains `<root>/<host>/<project>` (or
+   * a registered workspace owns it); the checkout is where identity and the
+   * release gates run.
+   */
+  checkoutRoots?: readonly string[]
 }
 
 // Not asserted against `Config`: a volatile field's schema input is the bare
@@ -126,6 +134,7 @@ export const Config = z.object({
   skillSources: z.array(GitlabSkillSourceSchema).default([]).volatile(),
   hostTokens: GitlabHostTokensSchema.volatile(),
   skillCloneRoot: z.string(),
+  checkoutRoots: z.array(z.string()).default(['~/Desktop/gitlab']),
 })
 
 /** Upper bound for one action request body. */
@@ -382,6 +391,10 @@ export function apply(ctx: Context, config: Config): void {
 
   const rowsByProject = new Map<string, ProjectRows>()
   const apisByProject = new Map<string, GitlabApi>()
+  const foreignApis = new Map<string, GitlabApi>()
+  const checkoutByProject = new Map<string, { at: number; path: string | undefined }>()
+  const remoteByCheckoutPath = new Map<string, { at: number; remote: GitlabRemote | undefined }>()
+  const CHECKOUT_TTL_MS = 60_000
   const remoteByWorkspace = new Map<string, GitlabRemote | null>()
   const projectByWorkspace = new Map<string, string | null>()
   const defaultBranchByProject = new Map<string, string | null>()
@@ -536,6 +549,71 @@ export function apply(ctx: Context, config: Config): void {
   }), 'dsh-gitlab: actions route')
 
   /** Look one workspace up by id: the registry, the cwd sentinel, or the configured project. */
+  /**
+   * A GitLab client for a project that is not the open workspace's project.
+   * The token is resolved for the link's host (settings per-host token, then
+   * the default), never borrowed from another host.
+   */
+  const apiForTarget = (host: string, project: string): GitlabApi => {
+    const key = `${host}/${project}`
+    const cached = foreignApis.get(key)
+    if (cached !== undefined) return cached
+    const api = new GitlabApi({
+      baseUrl: config.baseUrl ?? `https://${host}/api/v4`,
+      // A foreign host gets only its explicit per-host token: never send the
+      // default token to a host the user has not configured for this plugin.
+      tokenProvider: () => settingsSection?.hostTokens?.[host] ?? configHostTokens?.[host],
+      fetchImpl: internals.fetchImpl,
+    })
+    foreignApis.set(key, api)
+    if (foreignApis.size > 64) {
+      const oldest = foreignApis.keys().next().value
+      if (oldest !== undefined) foreignApis.delete(oldest)
+    }
+    return api
+  }
+
+  /**
+   * Find a local checkout for an MR's project: first the configured roots as
+   * `<root>/<host>/<project>`, then registered workspaces whose origin matches.
+   * The checkout is the authorization anchor for a foreign card and the place
+   * where identity and release gates run.
+   */
+  const resolveCheckout = async (host: string, project: string): Promise<string | undefined> => {
+    const key = `${host}/${project}`
+    const cached = checkoutByProject.get(key)
+    if (cached !== undefined && Date.now() - cached.at < CHECKOUT_TTL_MS) return cached.path
+    let found: string | undefined
+    const roots = (config.checkoutRoots ?? []).map(root => root.startsWith('~/') ? join(homedir(), root.slice(2)) : root)
+    for (const root of roots) {
+      const rootPath = resolve(root)
+      const candidate = resolve(rootPath, host, project)
+      if (!candidate.startsWith(rootPath + sep) || !existsSync(join(candidate, '.git'))) continue
+      const remote = await detectRemote(candidate)
+      if (remote?.host === host && remote.project === project) { found = candidate; break }
+    }
+    if (found === undefined) {
+      const registry = ctx.get('workspaceRegistry') as { list(): WorkspaceLike[] } | undefined
+      for (const entry of registry?.list() ?? []) {
+        if (entry.path === '' || !existsSync(join(entry.path, '.git'))) continue
+        const cachedRemote = remoteByCheckoutPath.get(entry.path)
+        let remote: GitlabRemote | undefined
+        if (cachedRemote !== undefined && Date.now() - cachedRemote.at < CHECKOUT_TTL_MS) remote = cachedRemote.remote
+        else {
+          remote = await detectRemote(entry.path)
+          remoteByCheckoutPath.set(entry.path, { at: Date.now(), remote })
+        }
+        if (remote?.host === host && remote.project === project) { found = entry.path; break }
+      }
+    }
+    checkoutByProject.set(key, { at: Date.now(), path: found })
+    if (checkoutByProject.size > 64) {
+      const oldest = checkoutByProject.keys().next().value
+      if (oldest !== undefined) checkoutByProject.delete(oldest)
+    }
+    return found
+  }
+
   const resolveWorkspace = (workspaceId: string): WorkspaceLike | undefined => {
     if (config.project !== undefined) {
       return workspaceId === '__configured__' ? { id: '__configured__', path: '', title: config.project } : undefined
@@ -675,6 +753,8 @@ export function apply(ctx: Context, config: Config): void {
     projectForWorkspace: workspaceId => projectByWorkspace.get(workspaceId) ?? null,
     workspaceFor: workspaceId => resolveWorkspace(workspaceId),
     apiForProject: project => apisByProject.get(project),
+    apiForTarget,
+    resolveCheckout,
   })
 
   // ── settings namespace ────────────────────────────────────────────────────

@@ -60,6 +60,14 @@ export interface Config {
     hostTokens?: Volatile<Readonly<Record<string, string>> | undefined>;
     /** Local checkout root; each source clones its repositories under `<skillCloneRoot>/<id>/`. */
     skillCloneRoot?: string;
+    /**
+     * Roots scanned for a local checkout of an MR's project. A foreign-project
+     * card (a different project than the open workspace) is only readable and
+     * actionable when one of these roots contains `<root>/<host>/<project>` (or
+     * a registered workspace owns it); the checkout is where identity and the
+     * release gates run.
+     */
+    checkoutRoots?: readonly string[];
 }
 export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     token: z<string, string, "volatile">;
@@ -86,6 +94,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     }>>[]>, "volatile-defined">;
     hostTokens: z<NoInfer<import("@deepseek-ai/cosmokit").Dict<string, string>>, NoInfer<import("@deepseek-ai/cosmokit").Dict<string, string>>, "volatile">;
     skillCloneRoot: z<string, string, "plain">;
+    checkoutRoots: z<string[], string[], "defined">;
 }>>, Schemastery.ObjectT<NoInfer<{
     token: z<string, string, "volatile">;
     project: z<string, string, "plain">;
@@ -111,6 +120,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     }>>[]>, "volatile-defined">;
     hostTokens: z<NoInfer<import("@deepseek-ai/cosmokit").Dict<string, string>>, NoInfer<import("@deepseek-ai/cosmokit").Dict<string, string>>, "volatile">;
     skillCloneRoot: z<string, string, "plain">;
+    checkoutRoots: z<string[], string[], "defined">;
 }>>, "plain">;
 /** One workspace row in the wire snapshot. */
 export interface WorkspaceStatus {
