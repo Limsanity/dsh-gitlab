@@ -18,7 +18,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
@@ -27,6 +27,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { SettingsConflictError } from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-skill'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { planBundle } from './bundle.ts'
 import { gitClone, gitCommitPush, gitPull, refreshOriginToken } from './git.ts'
 import { GitlabApi, parseGitRemote, type GitlabRemote, type MrRow, type PipelineRow } from './gitlab.ts'
 import { isTrustedLocalRequest } from './fence.ts'
@@ -1015,11 +1016,24 @@ export function apply(ctx: Context, config: Config): void {
 
     toolCtx.tools.register(defineTool({
       name: 'gitlab_skill_save',
-      description: 'Write one checked-out skill\'s SKILL.md back to its GitLab repository (commit + push). Requires approval.',
+      description: 'Write a checked-out skill back to its GitLab repository (commit + push): SKILL.md plus any bundle files. Requires approval.',
       parameters: {
         sourceId: { type: 'string', required: true, description: 'The source id.' },
         repo: { type: 'string', required: true, description: 'The repository (skill) name.' },
-        content: { type: 'string', required: true, description: 'The full SKILL.md content to write.' },
+        content: { type: 'string', description: 'The full SKILL.md content to write. Equivalent to files["SKILL.md"].' },
+        entries: {
+          type: 'array',
+          description: 'Extra bundle files for directory skills (scripts/, references/): [{path, content}] with repository-relative paths.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: { type: 'string', required: true, description: 'Repository-relative POSIX path.' },
+              content: { type: 'string', required: true, description: 'UTF-8 text of the file.' },
+            },
+          },
+        },
+        delete: { type: 'array', items: { type: 'string' }, description: 'Repository-relative paths to remove in the same commit.' },
         message: { type: 'string', description: 'Optional commit message.' },
       },
       output: {
@@ -1034,8 +1048,18 @@ export function apply(ctx: Context, config: Config): void {
         if (source === undefined) throw new Error(`unknown sourceId "${args.sourceId}"`)
         const dest = join(cloneRoot, source.id, args.repo)
         if (!existsSync(dest)) throw new Error(`skill repository "${args.repo}" is not checked out; pull it first`)
-        await requireApproval(exec, 'gitlab_skill_save', `commit SKILL.md of "${args.repo}" to ${source.group}`)
-        await writeFile(join(dest, 'SKILL.md'), args.content)
+        await requireApproval(exec, 'gitlab_skill_save', `commit ${String(args.repo)} to ${source.group}`)
+        const plan = planBundle({
+          content: typeof args.content === 'string' ? args.content : undefined,
+          entries: Array.isArray(args.entries) ? args.entries as Array<{ path: string; content: string }> : undefined,
+          delete: Array.isArray(args.delete) ? args.delete as string[] : undefined,
+        })
+        for (const write of plan.writes) {
+          const target = join(dest, write.path)
+          await mkdir(dirname(target), { recursive: true })
+          await writeFile(target, write.content)
+        }
+        for (const path of plan.deletes) await rm(join(dest, path), { recursive: true, force: true })
         await refreshOriginToken(dest, sourceToken(source))
         await gitCommitPush(dest, typeof args.message === 'string' && args.message !== '' ? args.message : `update skill ${args.repo}`)
         invalidateAll()
@@ -1132,13 +1156,15 @@ export function apply(ctx: Context, config: Config): void {
         res.end()
         return
       }
-      const body = await readJsonBody(req) as Partial<{ sourceId: unknown; repo: unknown; content: unknown; message: unknown }> | undefined
+      const body = await readJsonBody(req) as Partial<{ sourceId: unknown; repo: unknown; content: unknown; entries: unknown; delete: unknown; message: unknown }> | undefined
       const source = typeof body?.sourceId === 'string' ? sourceById(body.sourceId) : undefined
       const repo = typeof body?.repo === 'string' && body.repo !== '' ? body.repo : undefined
       const content = typeof body?.content === 'string' ? body.content : undefined
-      if (source === undefined || repo === undefined || content === undefined) {
+      const entries = Array.isArray(body?.entries) ? body.entries as Array<{ path: string; content: string }> : undefined
+      const removes = Array.isArray(body?.delete) ? body.delete as string[] : undefined
+      if (source === undefined || repo === undefined || (content === undefined && entries === undefined)) {
         res.writeHead(400)
-        res.end('sourceId, repo, and content are required')
+        res.end('sourceId, repo, and content or entries are required')
         return
       }
       const dest = join(cloneRoot, source.id, repo)
@@ -1148,7 +1174,13 @@ export function apply(ctx: Context, config: Config): void {
         return
       }
       try {
-        await writeFile(join(dest, 'SKILL.md'), content)
+        const plan = planBundle({ content, entries, delete: removes })
+        for (const write of plan.writes) {
+          const target = join(dest, write.path)
+          await mkdir(dirname(target), { recursive: true })
+          await writeFile(target, write.content)
+        }
+        for (const path of plan.deletes) await rm(join(dest, path), { recursive: true, force: true })
         await refreshOriginToken(dest, sourceToken(source))
         await gitCommitPush(dest, typeof body?.message === 'string' && body.message !== '' ? body.message : `update skill ${repo}`)
         invalidateAll()
